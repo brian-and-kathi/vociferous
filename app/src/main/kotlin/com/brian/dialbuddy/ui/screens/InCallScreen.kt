@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.brian.dialbuddy.R
 import com.brian.dialbuddy.domain.ContactAccess
+import com.brian.dialbuddy.domain.formatShownNumber
 import com.brian.dialbuddy.domain.ContactNotice
 import com.brian.dialbuddy.domain.ContactPanel
 import com.brian.dialbuddy.domain.callPageAfterReorder
@@ -157,6 +158,7 @@ fun InCallScreen(
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
         if (calls.isEmpty()) return@Box
+        val toneKey = calls.firstOrNull { it.state == Call.STATE_ACTIVE }?.key
         val contactName = match?.name?.takeIf { it.isNotBlank() }
         Column(Modifier.fillMaxSize()) {
             Text(
@@ -174,6 +176,7 @@ fun InCallScreen(
                 RaggedCard(
                     seed = page,
                     title = when {
+                        line == null && toneKey != null -> stringResource(R.string.tone_keypad)
                         line == null -> null
                         line.isIncoming() -> stringResource(R.string.incoming_call)
                         else -> stringResource(R.string.active_call)
@@ -183,7 +186,9 @@ fun InCallScreen(
                     stroke = PhoneStroke,
                     modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
-                    if (line == null) {
+                    if (line == null && toneKey != null) {
+                        CallKeypad(toneKey, Modifier.fillMaxSize())
+                    } else if (line == null) {
                         KeypadPane(
                             digits = digits,
                             contactName = contactName,
@@ -480,18 +485,7 @@ private fun ActiveCall(
     notice: ContactNotice,
     modifier: Modifier,
 ) {
-    var tonesOpen by remember { mutableStateOf(false) }
-    if (!tonesOpen) {
-        ActiveControls(line, state, profile, notice, modifier) { tonesOpen = true }
-        return
-    }
-    Column(modifier) {
-        CallKeypad(line.key, Modifier.weight(1f).fillMaxWidth())
-        TextAction(
-            stringResource(R.string.close),
-            Modifier.fillMaxWidth().padding(top = 8.dp),
-        ) { tonesOpen = false }
-    }
+    ActiveControls(line, state, profile, notice, modifier)
 }
 
 @Composable
@@ -537,6 +531,7 @@ private fun IncomingCall(
     modifier: Modifier,
 ) {
     val number = line.number
+    val shownNumber = formatShownNumber(number)
     val name = profile?.name?.takeIf { it.isNotBlank() }
     Column(
         modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -546,14 +541,14 @@ private fun IncomingCall(
             val initial = name?.firstOrNull()?.uppercase() ?: stringResource(R.string.unknown_mark)
             CallerPhoto(profile.photoUri, initial)
             Text(
-                name ?: number.ifBlank { stringResource(R.string.unknown) },
+                name ?: shownNumber.ifBlank { stringResource(R.string.unknown) },
                 color = Ink,
                 fontSize = 28.sp,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
             )
             if (!name.isNullOrBlank() && number.isNotBlank()) {
-                Text(number, color = InkMuted, fontSize = 16.sp, textAlign = TextAlign.Center)
+                Text(shownNumber, color = InkMuted, fontSize = 16.sp, textAlign = TextAlign.Center)
             }
         } else {
             Text(
@@ -564,7 +559,7 @@ private fun IncomingCall(
                 modifier = Modifier.fillMaxWidth(),
             )
             if (number.isNotBlank()) {
-                Text(number, color = InkMuted, fontSize = 16.sp, textAlign = TextAlign.Center)
+                Text(shownNumber, color = InkMuted, fontSize = 16.sp, textAlign = TextAlign.Center)
             }
             ContactNoticeLine(notice, number)
         }
@@ -619,7 +614,6 @@ private fun ActiveControls(
     profile: ContactProfile?,
     notice: ContactNotice,
     modifier: Modifier,
-    onKeypad: () -> Unit,
 ) {
     CallerBody(line, profile, notice, modifier) {
         Row(
@@ -645,11 +639,6 @@ private fun ActiveControls(
                 modifier = Modifier.weight(1f),
             ) { Calls.toggleMute() }
         }
-        TextAction(
-            stringResource(R.string.tone_keypad),
-            Modifier.fillMaxWidth().padding(top = 12.dp),
-            onClick = onKeypad,
-        )
         WireAction(
             stringResource(R.string.hangup),
             Danger,
@@ -668,10 +657,11 @@ private fun CallerBody(
     actions: @Composable () -> Unit,
 ) {
     val number = line.number
+    val shownNumber = formatShownNumber(number)
     val recognized = profile != null
     val name = profile?.name?.takeIf { it.isNotBlank() }
     val title = name
-        ?: number.takeIf { it.isNotBlank() }
+        ?: shownNumber.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.unknown_caller)
     Column(
         modifier.padding(horizontal = 8.dp),
@@ -679,7 +669,7 @@ private fun CallerBody(
     ) {
         Text(title, color = Ink, fontSize = 28.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
         if (name != null && number.isNotBlank()) {
-            Text(number, color = InkMuted, fontSize = 16.sp)
+            Text(shownNumber, color = InkMuted, fontSize = 16.sp)
         }
         Text(
             callStateLabel(line.state),
@@ -875,4 +865,4 @@ private fun pageDots(page: Int, count: Int): String {
     return (0 until count).joinToString(" ") { if (it == page) "●" else "○" }
 }
 
-private const val TONE_MS = 160L
+private const val TONE_MS = 300L

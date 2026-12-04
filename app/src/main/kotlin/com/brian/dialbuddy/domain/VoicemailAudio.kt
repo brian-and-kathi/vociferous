@@ -59,34 +59,26 @@ fun PcmLevel.hasAudibleAudio(): Boolean? {
 
 enum class VoicemailPlay {
     Play,
-    Silent,
+    Download,
     Unavailable,
 }
 
-// No stored recording is silence, same as a file that decodes to nothing.
-// A file that could not be decoded still tries to play.
-fun voicemailPlay(hasContent: Boolean?, audible: Boolean?): VoicemailPlay = when {
-    hasContent == null -> VoicemailPlay.Unavailable
-    !hasContent -> VoicemailPlay.Silent
-    audible == false -> VoicemailPlay.Silent
-    else -> VoicemailPlay.Play
+// A missing file still has to be fetched. A file that is present plays, quiet or not.
+fun voicemailPlay(hasContent: Boolean?): VoicemailPlay = when (hasContent) {
+    null -> VoicemailPlay.Unavailable
+    false -> VoicemailPlay.Download
+    true -> VoicemailPlay.Play
 }
 
-// The provider duration counts a missing or silent file as several seconds.
-// Only a recording that is present and audible keeps that length.
+// A positive carrier length is how long the message is, including a quiet recording.
+// Otherwise a fully decoded file supplies the length. Unknown stays unknown, not zero.
 fun shownDurationSeconds(carrierSeconds: Int?, level: PcmLevel?, hasContent: Boolean = true): Int? {
-    if (!hasContent) return 0
-    val measured = level
-    return when (measured?.hasAudibleAudio()) {
-        null -> carrierSeconds
-        false -> 0
-        true -> when {
-            carrierSeconds != null && carrierSeconds > 0 -> carrierSeconds
-            measured.exhausted && measured.sampleRate > 0 && measured.totalFrames > 0 -> {
-                val millis = measured.totalFrames.toLong() * 1000L / measured.sampleRate
-                ((millis + 500L) / 1000L).toInt().coerceAtLeast(1)
-            }
-            else -> carrierSeconds
-        }
-    }
+    if (!hasContent) return knownLength(carrierSeconds)
+    knownLength(carrierSeconds)?.let { return it }
+    val measured = level ?: return null
+    if (!measured.exhausted || measured.sampleRate <= 0 || measured.totalFrames <= 0) return null
+    val millis = measured.totalFrames.toLong() * 1000L / measured.sampleRate
+    return ((millis + 500L) / 1000L).toInt().takeIf { it > 0 }
 }
+
+private fun knownLength(seconds: Int?): Int? = seconds?.takeIf { it > 0 }

@@ -11,6 +11,7 @@ import android.service.notification.NotificationListenerService
 import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.CallLog
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -42,6 +43,7 @@ import com.brian.dialbuddy.domain.retainRecentStamps
 import com.brian.dialbuddy.domain.shownDurationSeconds
 import com.brian.dialbuddy.domain.tallyDeletions
 import com.brian.dialbuddy.domain.voicemailById
+import com.brian.dialbuddy.domain.voicemailCallerLabel
 import com.brian.dialbuddy.domain.WINDOW_MONTH_MILLIS
 import com.brian.dialbuddy.domain.WINDOW_WEEK_MILLIS
 import com.brian.dialbuddy.domain.WINDOW_YEAR_MILLIS
@@ -54,6 +56,7 @@ import com.brian.dialbuddy.telecom.VoicemailAudioProbe
 import com.brian.dialbuddy.telecom.VoicemailPlayer
 import com.brian.dialbuddy.telecom.VoicemailStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -63,6 +66,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private const val DOWNLOAD_TIMEOUT_MS = 25_000L
+private const val DOWNLOAD_POLL_MS = 1_000L
 
 enum class MainPage { Voicemail, Keypad }
 
@@ -135,6 +141,7 @@ data class DialUiState(
     val noticeAccess: Boolean = false,
     val playingVoicemailId: Long? = null,
     val playbackFraction: Float = 0f,
+    val downloadingIds: Set<Long> = emptySet(),
     val areaCodes: List<String> = emptyList(),
 )
 
@@ -166,7 +173,14 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
         store,
         speakerOn = false,
         onPlaying = { id ->
-            _state.update { it.copy(playingVoicemailId = id, playbackFraction = 0f) }
+            if (id != null) autoDownloads.remove(id)
+            _state.update {
+                it.copy(
+                    playingVoicemailId = id,
+                    playbackFraction = 0f,
+                    downloadingIds = autoDownloads + playerDownloads,
+                )
+            }
         },
         onProgress = { fraction ->
             _state.update { state ->
@@ -174,8 +188,12 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
             }
         },
         onError = { message -> toast(message) },
-        onSilent = { id -> markSilent(id) },
+        onDownloadState = { id, active -> setPlayerDownload(id, active) },
     )
+    private val probe = VoicemailAudioProbe(app)
+    private var fetchGeneration = 0
+    private val autoDownloads = LinkedHashSet<Long>()
+    private val playerDownloads = LinkedHashSet<Long>()
     private var loadGeneration = 0
     private var historyGeneration = 0
     private val callLogObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
@@ -320,6 +338,9 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
     private fun reloadMailbox() {
         val app = getApplication<Application>()
         val generation = ++loadGeneration
+        fetchGeneration += 1
+        autoDownloads.clear()
+        publishDownloads()
         if (!_state.value.isDialer) {
             _state.update {
                 it.copy(
@@ -339,11 +360,12 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     withMeasuredDurations(store.load()) to null
                 } catch (_: VoicemailAccessDenied) {
-                    emptyList<VoicemailEntry>() to app.getString(R.string.voicemail_denied)
+                    MeasuredMailbox(emptyList(), emptyList()) to app.getString(R.string.voicemail_denied)
                 }
             }
             if (generation != loadGeneration) return@launch
-            val (entries, failure) = loaded
+            val (measured, failure) = loaded
+            val entries = measured.entries
             if (failure != null) {
                 _state.update {
                     it.copy(
@@ -359,6 +381,11 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
             }
             val names = withContext(Dispatchers.IO) { namesFor(entries) }
             if (generation != loadGeneration) return@launch
+            uploadPendingDeletes()
+            if (generation != loadGeneration) return@launch
+            val fetchToken = ++fetchGeneration
+            autoDownloads.clear()
+            autoDownloads.addAll(measured.missingAudio.map { it.id })
             _state.update {
                 it.copy(
                     entries = entries,
@@ -366,6 +393,7 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
                     busy = false,
                     scanned = true,
                     loaded = true,
+                    downloadingIds = autoDownloads + playerDownloads,
                     statusText = if (presentVoicemails(entries).isEmpty()) {
                         app.getString(R.string.mailbox_empty)
                     } else {
@@ -373,7 +401,83 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
                     },
                 )
             }
+            downloadMissing(fetchToken, measured.missingAudio)
         }
+    }
+
+    private fun setPlayerDownload(id: Long, active: Boolean) {
+        if (active) playerDownloads.add(id) else playerDownloads.remove(id)
+        publishDownloads()
+    }
+
+    private fun publishDownloads() {
+        val ids = (autoDownloads + playerDownloads).toSet()
+        _state.update { it.copy(downloadingIds = ids) }
+    }
+
+    private fun downloadMissing(generation: Int, missing: List<MissingAudio>) {
+        if (missing.isEmpty()) return
+        val app = getApplication<Application>()
+        for (item in missing) {
+            viewModelScope.launch {
+                val accepted = withContext(Dispatchers.IO) {
+                    store.fetch(app, item.id, item.sourcePackage)
+                }
+                if (generation != fetchGeneration) return@launch
+                if (!accepted) {
+                    finishAutoDownload(generation, item.id)
+                    return@launch
+                }
+                val deadline = SystemClock.elapsedRealtime() + DOWNLOAD_TIMEOUT_MS
+                while (generation == fetchGeneration && SystemClock.elapsedRealtime() < deadline) {
+                    val ready = withContext(Dispatchers.IO) {
+                        try {
+                            store.media(item.id).hasContent
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                    if (ready) {
+                        val shown = withContext(Dispatchers.IO) { measureDuration(item.id, item.sourcePackage) }
+                        if (generation != fetchGeneration) return@launch
+                        _state.update { state ->
+                            state.copy(
+                                entries = state.entries.map { entry ->
+                                    if (entry.id == item.id) entry.copy(durationSeconds = shown) else entry
+                                },
+                            )
+                        }
+                        finishAutoDownload(generation, item.id)
+                        return@launch
+                    }
+                    delay(DOWNLOAD_POLL_MS)
+                }
+                finishAutoDownload(generation, item.id)
+            }
+        }
+    }
+
+    private fun finishAutoDownload(generation: Int, id: Long) {
+        if (generation != fetchGeneration) return
+        autoDownloads.remove(id)
+        publishDownloads()
+    }
+
+    private fun measureDuration(id: Long, sourcePackage: String?): Int? {
+        val entry = _state.value.entries.firstOrNull { it.id == id }
+        val carrier = entry?.durationSeconds
+        val media = try {
+            store.media(id)
+        } catch (_: VoicemailAccessDenied) {
+            return shownDurationSeconds(carrier, null, hasContent = false)
+        }
+        if (!media.hasContent) return shownDurationSeconds(carrier, null, hasContent = false)
+        val level = try {
+            probe.measure(store.itemUri(id, sourcePackage ?: media.sourcePackage))
+        } catch (_: Exception) {
+            null
+        }
+        return shownDurationSeconds(carrier, level)
     }
 
     private fun reloadHistory() {
@@ -429,22 +533,9 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun markSilent(id: Long) {
-        _state.update { state ->
-            val playingThis = state.playingVoicemailId == id
-            state.copy(
-                entries = state.entries.map { entry ->
-                    if (entry.id == id) entry.copy(durationSeconds = 0) else entry
-                },
-                playingVoicemailId = if (playingThis) null else state.playingVoicemailId,
-                playbackFraction = if (playingThis) 0f else state.playbackFraction,
-            )
-        }
-    }
-
-    private fun withMeasuredDurations(entries: List<VoicemailEntry>): List<VoicemailEntry> {
-        val probe = VoicemailAudioProbe(getApplication())
-        return entries.map { entry ->
+    private fun withMeasuredDurations(entries: List<VoicemailEntry>): MeasuredMailbox {
+        val missing = ArrayList<MissingAudio>()
+        val measured = entries.map { entry ->
             if (entry.deleted) return@map entry
             val media = try {
                 store.media(entry.id)
@@ -452,6 +543,7 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
                 return@map entry
             }
             if (!media.hasContent) {
+                missing += MissingAudio(entry.id, media.sourcePackage)
                 val shown = shownDurationSeconds(entry.durationSeconds, null, hasContent = false)
                 return@map if (shown == entry.durationSeconds) entry else entry.copy(durationSeconds = shown)
             }
@@ -463,10 +555,18 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
             val shown = shownDurationSeconds(entry.durationSeconds, level)
             if (shown == entry.durationSeconds) entry else entry.copy(durationSeconds = shown)
         }
+        return MeasuredMailbox(measured, missing)
     }
 
     private fun namesFor(entries: List<VoicemailEntry>): Map<String, String> =
         namesForNumbers(entries.mapNotNull { it.number })
+
+    private data class MissingAudio(val id: Long, val sourcePackage: String?)
+
+    private data class MeasuredMailbox(
+        val entries: List<VoicemailEntry>,
+        val missingAudio: List<MissingAudio>,
+    )
 
     private data class CallerMatch(val name: String, val photo: String?)
 
@@ -651,8 +751,11 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
 
     fun askDeleteOne(id: Long) {
         val entry = voicemailById(_state.value.entries, id) ?: return
-        val label = _state.value.contacts[entry.number]
-            ?: getApplication<Application>().getString(R.string.unknown_caller)
+        val label = voicemailCallerLabel(
+            _state.value.contacts[entry.number],
+            entry.number,
+            getApplication<Application>().getString(R.string.unknown_caller),
+        )
         _state.update { it.copy(pendingConfirm = PendingConfirm.One(id, label)) }
     }
 
@@ -809,6 +912,18 @@ class DialViewModel(app: Application) : AndroidViewModel(app) {
             storage.setLong(AppStorage.Keys.DELETED_KNOWN, known)
             storage.setLong(AppStorage.Keys.DELETED_UNKNOWN, unknown)
             storage.setLong(AppStorage.Keys.DELETED_BULK, bulkTotal)
+            uploadPendingDeletes()
+        }
+    }
+
+    private fun uploadPendingDeletes() {
+        val app = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                store.uploadPendingDeletes(app)
+            } catch (_: VoicemailAccessDenied) {
+                android.util.Log.w("VoicemailStore", "carrier delete upload was denied")
+            }
         }
     }
 

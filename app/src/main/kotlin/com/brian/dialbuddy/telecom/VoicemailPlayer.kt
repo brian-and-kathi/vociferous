@@ -1,7 +1,6 @@
 package com.brian.dialbuddy.telecom
 
 import android.content.Context
-import android.content.Intent
 import android.database.ContentObserver
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -16,7 +15,6 @@ import android.os.SystemClock
 import android.provider.VoicemailContract
 import android.util.Log
 import com.brian.dialbuddy.domain.VoicemailPlay
-import com.brian.dialbuddy.domain.hasAudibleAudio
 import com.brian.dialbuddy.domain.voicemailPlay
 import java.util.concurrent.Executors
 
@@ -27,13 +25,12 @@ class VoicemailPlayer(
     private val onPlaying: (Long?) -> Unit,
     private val onProgress: (Float) -> Unit,
     private val onError: (String) -> Unit,
-    private val onSilent: (Long) -> Unit,
+    private val onDownloadState: (Long, Boolean) -> Unit,
 ) {
     private val app = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private val audio = app.getSystemService(AudioManager::class.java)
-    private val probe = VoicemailAudioProbe(app)
     // MODE_IN_COMMUNICATION ducks USAGE_MEDIA, so the message shares the
     // voice-communication stream that the earpiece and speaker route actually switch.
     private val speech = AudioAttributes.Builder()
@@ -41,7 +38,7 @@ class VoicemailPlayer(
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
     private val cueAttributes = AudioAttributes.Builder()
-        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+        .setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
         .build()
 
@@ -56,6 +53,7 @@ class VoicemailPlayer(
     private var cueTrack: AudioTrack? = null
     private var previousMode: Int? = null
     private var preparing = false
+    private var downloadId: Long? = null
 
     fun play(id: Long) {
         if (Calls.state.value.calls.isNotEmpty()) {
@@ -64,28 +62,27 @@ class VoicemailPlayer(
         }
         halt(clearPlaying = true)
         val token = generation
+        onPlaying(id)
         io.execute {
             val media = try {
                 store.media(id)
             } catch (_: VoicemailAccessDenied) {
                 null
             }
-            val level = if (media != null && media.hasContent) {
-                probe.measure(store.itemUri(id, media.sourcePackage))
-            } else {
-                null
-            }
             main.post {
                 if (token != generation) return@post
-                val action = voicemailPlay(media?.hasContent, level?.hasAudibleAudio())
-                Log.i(TAG, "play id=$id hasContent=${media?.hasContent} audible=${level?.hasAudibleAudio()} action=$action")
-                when (action) {
+                when (voicemailPlay(media?.hasContent)) {
                     VoicemailPlay.Unavailable -> fail(app.getString(com.brian.dialbuddy.R.string.play_failed))
-                    VoicemailPlay.Silent -> onSilent(id)
-                    VoicemailPlay.Play -> {
-                        onPlaying(id)
-                        startPlayer(id, media?.sourcePackage, token)
+                    VoicemailPlay.Download -> {
+                        downloadId = id
+                        onDownloadState(id, true)
+                        if (store.fetch(app, id, media?.sourcePackage)) {
+                            watch(id, media?.sourcePackage, token)
+                        } else {
+                            fail(app.getString(com.brian.dialbuddy.R.string.download_failed))
+                        }
                     }
+                    VoicemailPlay.Play -> startPlayer(id, media?.sourcePackage, token)
                 }
             }
         }
@@ -103,6 +100,8 @@ class VoicemailPlayer(
     private fun halt(clearPlaying: Boolean) {
         generation += 1
         preparing = false
+        downloadId?.let { onDownloadState(it, false) }
+        downloadId = null
         clearWatch()
         stopClock()
         stopCue()
@@ -122,10 +121,6 @@ class VoicemailPlayer(
 
     private fun startPlayer(id: Long, sourcePackage: String?, token: Int) {
         if (token != generation) return
-        if (!requestFocus()) {
-            fail(app.getString(com.brian.dialbuddy.R.string.play_failed))
-            return
-        }
         preparing = true
         clearWatch()
         releasePlayer()
@@ -134,9 +129,12 @@ class VoicemailPlayer(
         mp.setAudioAttributes(speech)
         mp.setOnPreparedListener { prepared ->
             if (token != generation) return@setOnPreparedListener
-            applyRoute(prepared)
             playCue(START_HZ, START_MS) {
                 if (token != generation) return@playCue
+                if (!requestFocus()) {
+                    fail(app.getString(com.brian.dialbuddy.R.string.play_failed))
+                    return@playCue
+                }
                 try {
                     applyRoute(prepared)
                     prepared.start()
@@ -157,6 +155,8 @@ class VoicemailPlayer(
                 mp.stop()
             } catch (_: IllegalStateException) {
             }
+            restoreRoute()
+            abandonFocus()
             playCue(END_HZ, END_MS) {
                 if (token == generation) stop()
             }
@@ -166,26 +166,10 @@ class VoicemailPlayer(
             true
         }
         try {
-            applyRoute(mp)
             mp.setDataSource(app, store.itemUri(id, sourcePackage))
             mp.prepareAsync()
         } catch (_: Exception) {
             fail(app.getString(com.brian.dialbuddy.R.string.play_failed))
-        }
-    }
-
-    private fun requestDownload(id: Long, sourcePackage: String?): Boolean {
-        val pkg = sourcePackage?.takeIf { it.isNotBlank() } ?: FI_PACKAGE
-        val intent = Intent(VoicemailContract.ACTION_FETCH_VOICEMAIL).apply {
-            setDataAndType(store.itemUri(id, pkg), VOICEMAIL_ITEM)
-            setPackage(pkg)
-            addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
-        }
-        return try {
-            app.sendBroadcast(intent)
-            true
-        } catch (_: SecurityException) {
-            false
         }
     }
 
@@ -223,14 +207,11 @@ class VoicemailPlayer(
             } catch (_: Exception) {
                 false
             }
-            val level = if (ready) probe.measure(store.itemUri(id, sourcePackage)) else null
             main.post {
                 if (token != generation || preparing || !ready) return@post
-                if (level?.hasAudibleAudio() == false) {
-                    onSilent(id)
-                    halt(clearPlaying = true)
-                    return@post
-                }
+                downloadId = null
+                onDownloadState(id, false)
+                onPlaying(id)
                 preparing = true
                 startPlayer(id, sourcePackage, token)
             }
@@ -256,7 +237,6 @@ class VoicemailPlayer(
 
     private fun playCue(frequencyHz: Double, durationMs: Int, then: () -> Unit) {
         stopCue()
-        engageRoute()
         val samples = cueSamples(frequencyHz, durationMs)
         val track = try {
             AudioTrack.Builder()
@@ -275,7 +255,6 @@ class VoicemailPlayer(
             main.post(then)
             return
         }
-        outputDevice()?.let { track.preferredDevice = it }
         track.write(samples, 0, samples.size)
         cueTrack = track
         try {
@@ -409,8 +388,6 @@ class VoicemailPlayer(
     }
 
     private companion object {
-        const val FI_PACKAGE = "com.google.android.apps.tycho"
-        const val VOICEMAIL_ITEM = "vnd.android.cursor.item/voicemail"
         const val DOWNLOAD_TIMEOUT_MS = 25_000L
         const val POLL_MS = 1_000L
         const val CLOCK_MS = 100L

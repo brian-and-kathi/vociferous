@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.brian.dialbuddy.R
 import com.brian.dialbuddy.domain.CallKind
+import com.brian.dialbuddy.domain.formatShownNumber
 import com.brian.dialbuddy.domain.callDurationClock
 import com.brian.dialbuddy.ui.theme.Danger
 import coil.compose.AsyncImage
@@ -225,8 +226,9 @@ private fun HistoryRowView(
 ) {
     val placed = row.record.kind == CallKind.Outgoing
     val number = row.record.number
+    val shownNumber = formatShownNumber(number)
     val title = row.contactName
-        ?: number.takeIf { it.isNotBlank() }
+        ?: shownNumber.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.private_number)
     val missed = row.record.kind == CallKind.Missed ||
         row.record.kind == CallKind.Rejected ||
@@ -276,7 +278,7 @@ private fun HistoryRowView(
             Text(detail, color = kindColor, fontSize = 13.sp, modifier = Modifier.padding(top = 2.dp))
             if (row.contactName != null && number.isNotBlank()) {
                 Text(
-                    number,
+                    shownNumber,
                     color = muted,
                     fontSize = 12.sp,
                     maxLines = 1,

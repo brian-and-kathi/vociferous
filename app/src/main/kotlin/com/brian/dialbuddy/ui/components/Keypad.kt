@@ -5,6 +5,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -22,18 +25,24 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import coil.compose.AsyncImage
 import com.brian.dialbuddy.R
+import com.brian.dialbuddy.domain.formatShownNumber
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -50,8 +59,6 @@ import com.brian.dialbuddy.ui.theme.DigitStroke
 import com.brian.dialbuddy.ui.theme.DigitTint
 import com.brian.dialbuddy.ui.theme.Forest
 import com.brian.dialbuddy.ui.theme.InkMuted
-import kotlinx.coroutines.awaitCancellation
-
 private data class KeyFace(
     val digit: String,
     val letters: String,
@@ -208,16 +215,22 @@ private fun DigitWindow(
             .border(1.dp, stroke, RoundedCornerShape(8.dp))
             .padding(horizontal = 12.dp),
     ) {
+        val shown = formatShownNumber(digits)
+        val formatted = shown != digits
         Text(
-            text = if (digits.isEmpty()) {
-                buildAnnotatedString { append(hint) }
-            } else {
-                dialedText(digits)
+            text = when {
+                digits.isEmpty() -> buildAnnotatedString { append(hint) }
+                formatted -> buildAnnotatedString { append(shown) }
+                else -> dialedText(digits)
             },
             color = if (digits.isEmpty()) InkMuted else Digit,
             fontWeight = if (digits.isEmpty()) FontWeight.Normal else FontWeight.Medium,
-            fontSize = if (digits.isEmpty()) 14.sp else 26.sp,
-            letterSpacing = if (digits.isEmpty()) 0.sp else 2.sp,
+            fontSize = when {
+                digits.isEmpty() -> 14.sp
+                formatted -> 22.sp
+                else -> 26.sp
+            },
+            letterSpacing = if (digits.isEmpty() || formatted) 0.sp else 2.sp,
             textAlign = TextAlign.Center,
             modifier = Modifier
                 .align(Alignment.Center)
@@ -284,34 +297,54 @@ private fun WireKey(
     onUp: (() -> Unit)? = null,
 ) {
     val symbol = face.digit == "*" || face.digit == "#"
+    val sendsTone = onDown != null
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
+    var held by remember { mutableStateOf(false) }
     val down = rememberUpdatedState(onDown)
     val up = rememberUpdatedState(onUp)
-    if (onDown != null) {
-        LaunchedEffect(pressed) {
-            if (!pressed) return@LaunchedEffect
-            down.value?.invoke()
-            try {
-                awaitCancellation()
-            } finally {
-                up.value?.invoke()
+    val lit = if (sendsTone) held else pressed
+    val input = if (sendsTone) {
+        Modifier
+            .pointerInput(face.digit) {
+                awaitEachGesture {
+                    awaitFirstDown()
+                    held = true
+                    down.value?.invoke()
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        held = false
+                        up.value?.invoke()
+                    }
+                }
             }
-        }
-    }
-    val press = if (onLongClick != null) {
-        Modifier.combinedClickable(
-            interactionSource = interaction,
-            indication = null,
-            onClick = onClick,
-            onLongClick = onLongClick,
-        )
+            .semantics {
+                role = Role.Button
+                contentDescription = face.description
+                onClick {
+                    down.value?.invoke()
+                    up.value?.invoke()
+                    true
+                }
+            }
+    } else if (onLongClick != null) {
+        Modifier
+            .semantics { contentDescription = face.description }
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
     } else {
-        Modifier.clickable(
-            interactionSource = interaction,
-            indication = null,
-            onClick = onClick,
-        )
+        Modifier
+            .semantics { contentDescription = face.description }
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            )
     }
     Box(
         modifier = Modifier
@@ -319,21 +352,20 @@ private fun WireKey(
             .clip(CircleShape)
             .background(
                 when {
-                    pressed -> DigitLit
+                    lit -> DigitLit
                     symbol -> Color.Transparent
                     else -> DigitRest
                 },
             )
             .border(1.dp, stroke, CircleShape)
-            .semantics { contentDescription = face.description }
-            .then(press),
+            .then(input),
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = face.digit,
                 color = when {
-                    pressed -> Forest
+                    lit -> Forest
                     symbol -> Digit
                     else -> DigitTint
                 },
@@ -341,7 +373,7 @@ private fun WireKey(
             )
             Text(
                 text = face.letters,
-                color = if (pressed) Forest else InkMuted,
+                color = if (lit) Forest else InkMuted,
                 fontSize = 9.sp,
                 letterSpacing = 0.8.sp,
             )

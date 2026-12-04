@@ -56,6 +56,13 @@ fun chronologicalVoicemails(entries: List<VoicemailEntry>): List<VoicemailEntry>
 fun voicemailById(entries: List<VoicemailEntry>, id: Long): VoicemailEntry? =
     presentVoicemails(entries).firstOrNull { it.id == id }
 
+/** Contact name, otherwise the caller's number. Blank numbers stay the unknown-caller label. */
+fun voicemailCallerLabel(contactName: String?, number: String?, unknownCaller: String): String {
+    contactName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    number?.trim()?.takeIf { it.isNotEmpty() }?.let { return formatShownNumber(it) }
+    return unknownCaller
+}
+
 fun emptyVoicemails(entries: List<VoicemailEntry>, thresholdSeconds: Int): List<VoicemailEntry> {
     val threshold = clampThreshold(thresholdSeconds)
     return entries.filter { it.isEmpty(threshold) }

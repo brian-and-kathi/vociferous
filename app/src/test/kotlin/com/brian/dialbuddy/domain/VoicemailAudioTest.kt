@@ -8,21 +8,22 @@ import org.junit.Test
 
 class VoicemailAudioTest {
     @Test
-    fun silentPayloadDoesNotKeepASeveralSecondCarrierDuration() {
+    fun aQuietRecordingKeepsItsLength() {
         val level = PcmAccumulator(sampleRate = 8_000).apply {
             accept(ShortArray(8_000 * 6))
         }.level(exhausted = true)
         assertEquals(false, level.hasAudibleAudio())
-        assertEquals(0, shownDurationSeconds(carrierSeconds = 6, level = level))
+        assertEquals(6, shownDurationSeconds(carrierSeconds = 6, level = level))
+        assertEquals(6, shownDurationSeconds(carrierSeconds = null, level = level))
     }
 
     @Test
-    fun comfortNoiseStaysSilentAndSpeechKeepsTheCarrierLength() {
+    fun comfortNoiseKeepsItsLengthAndSpeechKeepsTheCarrierLength() {
         val noise = PcmAccumulator(sampleRate = 8_000).apply {
             accept(ShortArray(8_000 * 5) { 200 })
         }.level(exhausted = true)
         assertFalse(noise.hasAudibleAudio()!!)
-        assertEquals(0, shownDurationSeconds(5, noise))
+        assertEquals(5, shownDurationSeconds(5, noise))
 
         val speech = PcmAccumulator(sampleRate = 8_000).apply {
             accept(ShortArray(8_000) { 4_000 })
@@ -32,18 +33,19 @@ class VoicemailAudioTest {
     }
 
     @Test
-    fun aShortClickIsNotARecording() {
+    fun aShortClickKeepsTheCarrierLength() {
         val click = PcmAccumulator(sampleRate = 8_000).apply {
             accept(ShortArray(800) { 12_000 })
             accept(ShortArray(8_000 * 4))
         }.level(exhausted = true)
         assertEquals(false, click.hasAudibleAudio())
-        assertEquals(0, shownDurationSeconds(5, click))
+        assertEquals(5, shownDurationSeconds(5, click))
     }
 
     @Test
     fun anUnreadFileKeepsTheCarrierDuration() {
         assertNull(shownDurationSeconds(null, null))
+        assertNull(shownDurationSeconds(0, null))
         assertEquals(7, shownDurationSeconds(7, null))
         val partial = PcmAccumulator(sampleRate = 16_000).apply {
             accept(ShortArray(16_000 / 10))
@@ -77,20 +79,22 @@ class VoicemailAudioTest {
     }
 
     @Test
-    fun noContentDoesNotKeepASeveralSecondCarrierDurationOrStartPlayback() {
-        assertEquals(0, shownDurationSeconds(4, null, hasContent = false))
-        assertEquals(0, shownDurationSeconds(13, null, hasContent = false))
-        assertEquals(VoicemailPlay.Silent, voicemailPlay(hasContent = false, audible = null))
-        assertEquals(VoicemailPlay.Silent, voicemailPlay(hasContent = true, audible = false))
-        assertEquals(VoicemailPlay.Play, voicemailPlay(hasContent = true, audible = true))
-        assertEquals(VoicemailPlay.Play, voicemailPlay(hasContent = true, audible = null))
-        assertEquals(VoicemailPlay.Unavailable, voicemailPlay(hasContent = null, audible = null))
+    fun missingAudioKeepsAKnownLengthAndDoesNotPretendToBeZero() {
+        assertEquals(4, shownDurationSeconds(4, null, hasContent = false))
+        assertEquals(13, shownDurationSeconds(13, null, hasContent = false))
+        assertNull(shownDurationSeconds(0, null, hasContent = false))
+        assertNull(shownDurationSeconds(null, null, hasContent = false))
+        assertEquals(VoicemailPlay.Download, voicemailPlay(hasContent = false))
+        assertEquals(VoicemailPlay.Play, voicemailPlay(hasContent = true))
+        assertEquals(VoicemailPlay.Unavailable, voicemailPlay(hasContent = null))
     }
 
     @Test
-    fun anEmptyFileIsSilent() {
+    fun anEmptyFileKeepsAKnownLength() {
         val empty = PcmLevel(sampleRate = 0, totalFrames = 0, audibleFrames = 0, exhausted = true)
         assertEquals(false, empty.hasAudibleAudio())
-        assertEquals(0, shownDurationSeconds(8, empty))
+        assertEquals(8, shownDurationSeconds(8, empty))
+        assertNull(shownDurationSeconds(0, empty))
+        assertNull(shownDurationSeconds(null, empty))
     }
 }

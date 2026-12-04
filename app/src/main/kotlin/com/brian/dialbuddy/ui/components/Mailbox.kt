@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -54,7 +55,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.brian.dialbuddy.domain.formatShownNumber
 import com.brian.dialbuddy.domain.qualifiesForBulkDelete
+import com.brian.dialbuddy.domain.voicemailCallerLabel
 import com.brian.dialbuddy.ui.theme.Accent
 import com.brian.dialbuddy.ui.theme.Danger
 import com.brian.dialbuddy.ui.theme.OnDanger
@@ -146,6 +149,7 @@ fun MailboxPane(
     onThreshold: (Int) -> Unit,
     onDelete: () -> Unit,
     playingId: Long?,
+    downloadingIds: Set<Long>,
     playbackFraction: Float,
     onPlay: (Long) -> Unit,
     onDeleteOne: (Long) -> Unit,
@@ -227,6 +231,7 @@ fun MailboxPane(
                             row = row,
                             marked = marked,
                             playing = playingId == row.entry.id,
+                            downloading = row.entry.id in downloadingIds,
                             progress = if (playingId == row.entry.id) playbackFraction else 0f,
                             onPlay = onPlay,
                             onDeleteOne = onDeleteOne,
@@ -235,10 +240,12 @@ fun MailboxPane(
                     }
                 }
             }
-            selected?.let { row ->
+            selected?.let { picked ->
+                val row = rows.firstOrNull { it.entry.id == picked.entry.id } ?: picked
                 VoicemailDetailDialog(
                     row = row,
                     playing = playingId == row.entry.id,
+                    downloading = row.entry.id in downloadingIds,
                     marked = row.entry.qualifiesForBulkDelete(
                         thresholdSeconds,
                         recognized = row.contactName != null,
@@ -294,12 +301,17 @@ private fun VoicemailRowView(
     row: MailboxRow,
     marked: Boolean,
     playing: Boolean,
+    downloading: Boolean,
     progress: Float,
     onPlay: (Long) -> Unit,
     onDeleteOne: (Long) -> Unit,
     onOpen: () -> Unit,
 ) {
-    val title = row.contactName ?: stringResource(R.string.unknown_caller)
+    val title = voicemailCallerLabel(
+        row.contactName,
+        row.entry.number,
+        stringResource(R.string.unknown_caller),
+    )
     val duration = row.entry.durationSeconds
     Row(
         Modifier.fillMaxWidth().padding(horizontal = CardInset, vertical = 10.dp),
@@ -307,7 +319,7 @@ private fun VoicemailRowView(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.width(84.dp),
+            modifier = Modifier.widthIn(min = 84.dp, max = 168.dp),
         ) {
             ProfileMark(
                 marked = marked,
@@ -353,15 +365,26 @@ private fun VoicemailRowView(
                     }
                     if (playing) {
                         Canvas(Modifier.fillMaxSize()) {
-                            val stroke = 1.5.dp.toPx()
+                            val stroke = 2.5.dp.toPx()
                             val inset = stroke / 2f
+                            val arcSize = Size(size.width - stroke, size.height - stroke)
+                            val arcOrigin = Offset(inset, inset)
+                            drawArc(
+                                color = Accent.copy(alpha = 0.35f),
+                                startAngle = -90f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                topLeft = arcOrigin,
+                                size = arcSize,
+                                style = Stroke(width = stroke),
+                            )
                             drawArc(
                                 color = Accent,
                                 startAngle = -90f,
                                 sweepAngle = 360f * progress.coerceIn(0f, 1f),
                                 useCenter = false,
-                                topLeft = Offset(inset, inset),
-                                size = Size(size.width - stroke, size.height - stroke),
+                                topLeft = arcOrigin,
+                                size = arcSize,
                                 style = Stroke(width = stroke, cap = StrokeCap.Round),
                             )
                         }
@@ -375,11 +398,7 @@ private fun VoicemailRowView(
                 modifier = Modifier.padding(top = 6.dp),
             )
             Text(
-                text = if (duration == null) {
-                    stringResource(R.string.duration_unknown)
-                } else {
-                    pluralStringResource(R.plurals.duration_seconds, duration, duration)
-                },
+                text = durationText(downloading, duration),
                 color = Accent,
                 fontSize = 14.sp,
             )
@@ -427,9 +446,17 @@ private fun ProfileMark(
 }
 
 @Composable
+private fun durationText(downloading: Boolean, duration: Int?): String = when {
+    downloading -> stringResource(R.string.downloading_voicemail)
+    duration == null -> stringResource(R.string.duration_unknown)
+    else -> pluralStringResource(R.plurals.duration_seconds, duration, duration)
+}
+
+@Composable
 private fun VoicemailDetailDialog(
     row: MailboxRow,
     playing: Boolean,
+    downloading: Boolean,
     marked: Boolean,
     onPlay: () -> Unit,
     onDelete: () -> Unit,
@@ -437,6 +464,7 @@ private fun VoicemailDetailDialog(
     onViewContact: () -> Unit,
 ) {
     val known = row.contactName
+    val title = voicemailCallerLabel(known, row.entry.number, stringResource(R.string.unknown_caller))
     val duration = row.entry.durationSeconds
     AlertDialog(
         onDismissRequest = onClose,
@@ -451,7 +479,7 @@ private fun VoicemailDetailDialog(
                     size = 84.dp,
                 )
                 Text(
-                    known ?: stringResource(R.string.unknown_caller),
+                    title,
                     fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
@@ -464,18 +492,14 @@ private fun VoicemailDetailDialog(
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(detailWhen(row.entry.dateMillis), color = Ink, textAlign = TextAlign.Center)
                 Text(
-                    text = if (duration == null) {
-                        stringResource(R.string.duration_unknown)
-                    } else {
-                        pluralStringResource(R.plurals.duration_seconds, duration, duration)
-                    },
+                    text = durationText(downloading, duration),
                     color = Accent,
                     modifier = Modifier.padding(top = 8.dp),
                 )
                 if (known != null) {
                     val number = row.entry.number
                     if (!number.isNullOrBlank()) {
-                        Text(number, color = InkMuted, modifier = Modifier.padding(top = 8.dp))
+                        Text(formatShownNumber(number), color = InkMuted, modifier = Modifier.padding(top = 8.dp))
                     }
                 }
             }

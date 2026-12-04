@@ -42,6 +42,16 @@ class VoicemailRulesTest {
     }
 
     @Test
+    fun unknownCallerShowsTheNumber() {
+        assertEquals("5550100", voicemailCallerLabel(null, "5550100", "Unknown caller"))
+        assertEquals("(734) 365-6921", voicemailCallerLabel(null, "+17343656921", "Unknown caller"))
+        assertEquals("5550100", voicemailCallerLabel("  ", " 5550100 ", "Unknown caller"))
+        assertEquals("Ada", voicemailCallerLabel("Ada", "5550100", "Unknown caller"))
+        assertEquals("Unknown caller", voicemailCallerLabel(null, "  ", "Unknown caller"))
+        assertEquals("Unknown caller", voicemailCallerLabel(null, null, "Unknown caller"))
+    }
+
+    @Test
     fun mailboxListsTheOldestMessageFirst() {
         val older = VoicemailEntry(1, "555", 4, 10L, false)
         val newer = VoicemailEntry(2, "555", 4, 30L, false)

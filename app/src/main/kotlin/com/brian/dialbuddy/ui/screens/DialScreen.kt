@@ -1,6 +1,7 @@
 package com.brian.dialbuddy.ui.screens
 
 import android.app.Activity
+import android.telecom.Call
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -259,10 +260,12 @@ fun DialScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             ) { page ->
                 val line = calls.getOrNull(page - 1)
+                val toneKey = calls.firstOrNull { it.state == Call.STATE_ACTIVE }?.key
                 PageCard(
                     seed = page,
                     title = when {
                         page == 0 && areaCodesOpen -> stringResource(R.string.area_codes)
+                        page == 0 && toneKey != null -> stringResource(R.string.tone_keypad)
                         line == null -> null
                         line.isIncoming() -> stringResource(R.string.incoming_call)
                         else -> stringResource(R.string.active_call)
@@ -279,6 +282,8 @@ fun DialScreen(
                             onClose = { areaCodesOpen = false },
                             modifier = Modifier.fillMaxSize(),
                         )
+                    } else if (page == 0 && toneKey != null) {
+                        CallKeypad(toneKey, Modifier.fillMaxSize())
                     } else if (page == 0 || line == null) {
                         KeypadPane(
                             digits = state.digits,
@@ -874,6 +879,7 @@ private fun MailboxPage(viewModel: DialViewModel, state: DialUiState, tab: Mailb
         onThreshold = viewModel::setThreshold,
         onDelete = { viewModel.askDeleteVisible(tab) },
         playingId = state.playingVoicemailId,
+        downloadingIds = state.downloadingIds,
         playbackFraction = state.playbackFraction,
         onPlay = viewModel::play,
         onDeleteOne = viewModel::askDeleteOne,
